@@ -23,15 +23,8 @@ jobs:
   update-index:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout FGAA builder tools and pinned manifest
+      - name: Checkout repository
         uses: actions/checkout@v4
-        with:
-          repository: Heptagon196/FGAA
-          ref: master
-          sparse-checkout: |
-            resources/avatar-model
-            tools/avatar-model
-            tools/restore-avatar-model.py
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5

@@ -1,0 +1,100 @@
+{
+  "schemaVersion": 2,
+  "minAppFormatVersion": 2,
+  "model": {
+    "modelId": "fgaa-icon-embed-mnv3s",
+    "version": "v2.0.0",
+    "hfRepo": "heptagon196/fgaa-models",
+    "hfTag": "icon-embed-v2.0.0",
+    "hfRevision": "fbe21ef10d73a313cccdb69644e54f6aa0e85faa",
+    "hfPath": "icon-embed/v2/fgaa-icon-embed-mnv3s-v2.onnx",
+    "filename": "fgaa-icon-embed-mnv3s-v2.onnx",
+    "bytes": 6626668,
+    "sha256": "e5318b021f3233b2bf1e490486522b640880a7d191fbc72422d2a32a2eaa7cf4",
+    "license": "Apache-2.0",
+    "mirrors": [
+      "https://huggingface.co",
+      "https://hf-mirror.com"
+    ],
+    "specHfPath": "icon-embed/v2/model-spec.json",
+    "input": {
+      "name": "input",
+      "dtype": "float32",
+      "layout": "NCHW",
+      "height": 128,
+      "width": 128,
+      "colorOrder": "RGB",
+      "alphaCompositeRgb": [0, 0, 0],
+      "interpolation": "bicubic",
+      "cropRatio": 1.0,
+      "mean": [0.485, 0.456, 0.406],
+      "std": [0.229, 0.224, 0.225]
+    },
+    "output": {
+      "name": "embedding",
+      "dtype": "float32",
+      "embeddingDim": 128,
+      "l2Normalized": true
+    }
+  },
+  "index": {
+    "githubRepo": "Heptagon196/FGAA-vision-data",
+    "releaseTag": "avatar-vision-v2",
+    "manifestAssetName": "avatar-vision-manifest.json",
+    "manifestUrl": "https://github.com/Heptagon196/FGAA-vision-data/releases/download/avatar-vision-v2/avatar-vision-manifest.json",
+    "chaldeaDataMirrors": [
+      "https://data.chaldea.center",
+      "https://data-cn.chaldea.center"
+    ],
+    "atlasAssetMirrors": [
+      "https://static.atlasacademy.io",
+      "https://static.atlas.chaldea.center"
+    ],
+    "dtype": "float16_le",
+    "partitions": {
+      "servant_square": {
+        "file": "index_servant_square.fp16",
+        "kind": "servant",
+        "source": "faces",
+        "views": [
+          { "name": "square", "box": [0.0, 0.0, 1.0, 1.0] }
+        ]
+      },
+      "ce_square": {
+        "file": "index_ce_square.fp16",
+        "kind": "ce",
+        "source": "faces",
+        "views": [
+          { "name": "square", "box": [0.0, 0.0, 1.0, 1.0] }
+        ]
+      },
+      "ce_strip": {
+        "file": "index_ce_strip.fp16",
+        "kind": "ce",
+        "source": "faces",
+        "views": [
+          { "name": "ce_strip1", "box": [0.0, 0.18, 1.0, 0.46] },
+          { "name": "ce_strip2", "box": [0.0, 0.26, 1.0, 0.58] }
+        ]
+      },
+      "servant_status": {
+        "file": "index_servant_status.fp16",
+        "kind": "servant",
+        "source": "status",
+        "views": [
+          { "name": "full", "box": [0.0, 0.0, 1.0, 1.0] },
+          { "name": "upper", "box": [0.04, 0.0, 0.96, 0.74] }
+        ]
+      },
+      "servant_command": {
+        "file": "index_servant_command.fp16",
+        "kind": "servant",
+        "source": "commands",
+        "views": [
+          { "name": "full", "box": [0.0, 0.0, 1.0, 1.0] },
+          { "name": "upper", "box": [0.04, 0.0, 0.96, 0.76] }
+        ]
+      }
+    }
+  }
+}
