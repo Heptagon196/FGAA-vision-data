@@ -1,0 +1,139 @@
+name: Update Avatar Vision FP16 Index
+
+on:
+  schedule:
+    # Check Chaldea upstream every 6 hours (fast ~1s Stage-1 no-op when unchanged)
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      force_rebuild:
+        description: 'Force full 5-partition FP16 index rebuild and release even if upstream fingerprint is unchanged'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-avatar-vision-index
+  cancel-in-progress: false
+
+jobs:
+  update-index:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout FGAA builder tools and pinned manifest
+        uses: actions/checkout@v4
+        with:
+          repository: Heptagon196/FGAA
+          ref: master
+          sparse-checkout: |
+            resources/avatar-model
+            tools/avatar-model
+            tools/restore-avatar-model.py
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install lightweight CPU inference dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "onnxruntime>=1.20,<2" "numpy>=1.26" "pillow>=10.0"
+
+      - name: Restore Chaldea shard & icon cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            .cache/avatar-index-build/chaldea
+            .cache/avatar-index-build/icons
+            .cache/avatar-model-source
+          key: avatar-index-cache-v2-${{ hashFiles('resources/avatar-model/manifest.json') }}-${{ github.run_id }}
+          restore-keys: |
+            avatar-index-cache-v2-${{ hashFiles('resources/avatar-model/manifest.json') }}-
+            avatar-index-cache-v2-
+
+      - name: Stage 1 & 2 diff check against Chaldea data
+        id: check
+        run: |
+          EXTRA_ARGS=""
+          if [ "${{ inputs.force_rebuild }}" = "true" ]; then
+            EXTRA_ARGS="--force"
+          fi
+          python tools/avatar-model/build_index.py \
+            --check-only \
+            --prev-manifest "https://github.com/${{ github.repository }}/releases/download/avatar-vision-v2/avatar-vision-manifest.json" \
+            --github-output "$GITHUB_OUTPUT" \
+            $EXTRA_ARGS
+
+      - name: Restore pinned ONNX model from Hugging Face Hub
+        if: steps.check.outputs.changed == 'true'
+        run: |
+          python tools/restore-avatar-model.py \
+            --mirror official \
+            --dest .cache/avatar-index-build/model
+
+      - name: Build and sanity-check 5-partition FP16 index
+        id: build
+        if: steps.check.outputs.changed == 'true'
+        run: |
+          MODEL_FILE=$(python -c "import json; print(json.load(open('resources/avatar-model/manifest.json'))['model']['filename'])")
+          EXTRA_ARGS=""
+          if [ "${{ inputs.force_rebuild }}" = "true" ]; then
+            EXTRA_ARGS="--force"
+          fi
+          python tools/avatar-model/build_index.py \
+            --onnx ".cache/avatar-index-build/model/${MODEL_FILE}" \
+            --prev-manifest "https://github.com/${{ github.repository }}/releases/download/avatar-vision-v2/avatar-vision-manifest.json" \
+            --out-dir .cache/avatar-index-build/out \
+            --threads 4 \
+            --github-output "$GITHUB_OUTPUT" \
+            $EXTRA_ARGS
+
+      - name: Run avatar-model unit tests
+        if: steps.check.outputs.changed == 'true'
+        run: python -m unittest tools/avatar-model/test_avatar_model_tools.py -v
+
+      - name: Publish rolling GitHub Release (avatar-vision-v2)
+        if: steps.check.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="avatar-vision-v2"
+          REPO="${{ github.repository }}"
+          ZIP_NAME="${{ steps.build.outputs.zip_name }}"
+          IDX_VER="${{ steps.build.outputs.index_version }}"
+          VECTORS="${{ steps.build.outputs.total_vectors }}"
+          SVT_ASC="${{ steps.build.outputs.servant_ascension_count }}"
+          SVT_COS="${{ steps.build.outputs.servant_costume_count }}"
+          SVT_ST="${{ steps.build.outputs.servant_status_count }}"
+          SVT_CMD="${{ steps.build.outputs.servant_command_count }}"
+          CE_CNT="${{ steps.build.outputs.ce_count }}"
+          NOTES=$(cat <<EOF
+          Automated 5-partition FP16 icon & battle visual embedding index built from upstream Chaldea data (servants, costumes, Craft Essences, battle portraits, and command cards).
+
+          - **Index Version**: \`${IDX_VER}\`
+          - **Total Vectors**: \`${VECTORS}\` (\`servant_square\` + \`ce_square\` + \`ce_strip\` + \`servant_status\` + \`servant_command\`)
+          - **Indexed Coverage**: \`${SVT_ASC}\` servant ascensions · \`${SVT_COS}\` servant costumes · \`${CE_CNT}\` Craft Essences · \`${SVT_ST}\` battle status portraits · \`${SVT_CMD}\` battle command cards
+          - **Pinned ONNX Model**: \`heptagon196/fgaa-models\` (\`icon-embed-v2.0.0\`)
+          - **Manifest Asset**: \`avatar-vision-manifest.json\`
+          - **Archive Asset**: \`${ZIP_NAME}\`
+          EOF
+          )
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" --repo "$REPO" \
+              ".cache/avatar-index-build/out/avatar-vision-manifest.json" \
+              ".cache/avatar-index-build/out/${ZIP_NAME}" \
+              ".cache/avatar-index-build/out/SHA256SUMS.txt" \
+              --clobber
+            gh release edit "$TAG" --repo "$REPO" --title "FGAA Avatar Vision Index (v2)" --notes "$NOTES"
+          else
+            gh release create "$TAG" --repo "$REPO" --target main \
+              ".cache/avatar-index-build/out/avatar-vision-manifest.json" \
+              ".cache/avatar-index-build/out/${ZIP_NAME}" \
+              ".cache/avatar-index-build/out/SHA256SUMS.txt" \
+              --title "FGAA Avatar Vision Index (v2)" \
+              --notes "$NOTES"
+          fi
