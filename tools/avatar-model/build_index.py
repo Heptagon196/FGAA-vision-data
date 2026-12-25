@@ -14,7 +14,8 @@ Designed for both automated GitHub Actions updates and offline local builds:
    runs the pinned FP32 ONNX encoder (`fgaa-icon-embed-mnv3s-v2.onnx`) on CPU to produce:
      - `index_servant_square.fp16`  (`extraAssets.faces`, `[N_svt_face, 128]` float16_le)
      - `index_ce_square.fp16`       (`extraAssets.faces`, `[N_ce, 128]` float16_le)
-     - `index_ce_strip.fp16`        (`extraAssets.faces`, `[2 * N_ce, 128]` dual-band `[0.18,0.46]` + `[0.26,0.58]`)
+     - `index_ce_strip.fp16`        (`extraAssets.equipFace` 150×68 official horizontal strip `[N_ce, 128]`,
+                                     with per-CE fallback to `extraAssets.faces` dual-band crops if absent)
      - `index_servant_status.fp16`  (`extraAssets.status`, `[2 * N_svt_status, 128]` full + upper `[0.04,0,0.96,0.74]`)
      - `index_servant_command.fp16` (`extraAssets.commands`, `[2 * N_svt_cmd, 128]` full + upper `[0.04,0,0.96,0.76]`)
      - `index_manifest.json`
@@ -49,9 +50,11 @@ ROOT = _THIS_DIR.parents[1]
 if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
-from gameplay_forms import resolve_gameplay_form_id  # noqa: E402
+from gameplay_forms import resolve_gameplay_form_id, resolve_np_card_type, resolve_np_skill_changes  # noqa: E402
 
 DEFAULT_MANIFEST_PATH = ROOT / "resources/avatar-model/manifest.json"
+DEFAULT_VISION_CONFIG_PATH = ROOT / "resources/avatar-model/vision_config.json"
+GAMEPLAY_FORMS_PATH = _THIS_DIR / "gameplay_forms.py"
 USER_AGENT = "FGAA-AvatarIndexBuilder/1.0"
 IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32).reshape(3, 1, 1)
 IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(3, 1, 1)
@@ -114,13 +117,124 @@ def load_previous_manifest(source: Optional[str]) -> Optional[Dict[str, Any]]:
     return json.loads(p.read_text(encoding="utf-8"))
 
 
+def compute_vision_config_sha256(vision_config_path: Optional[Path]) -> str:
+    if vision_config_path is None or not vision_config_path.is_file():
+        return "none"
+    parsed = json.loads(vision_config_path.read_text(encoding="utf-8"))
+    if not isinstance(parsed, dict):
+        raise ValueError(f"vision_config.json must be a JSON object: {vision_config_path}")
+    canonical = json.dumps(parsed, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return sha256_bytes(canonical)
+
+
+def compute_build_config_digest(
+    pinned_manifest: Dict[str, Any],
+    vision_config_path: Optional[Path] = DEFAULT_VISION_CONFIG_PATH,
+    gameplay_forms_path: Optional[Path] = GAMEPLAY_FORMS_PATH,
+) -> Tuple[str, str, Dict[str, Any]]:
+    """Compute a deterministic digest covering schema, model, preprocessing, partition views,
+    form-mapping rules (`gameplay_forms.py`), and `vision_config.json`.
+
+    Any change to thresholds, mini-fan geometry, partition views, preprocessing spec, form-mapping rules,
+    model SHA-256, or schemaVersion produces a distinct digest and forces an incremental release.
+    """
+    model_cfg = pinned_manifest["model"]
+    index_cfg = pinned_manifest["index"]
+    vision_cfg_sha = compute_vision_config_sha256(vision_config_path)
+    gameplay_forms_sha = (
+        sha256_file(gameplay_forms_path)
+        if gameplay_forms_path is not None and gameplay_forms_path.is_file()
+        else "none"
+    )
+    partitions_canonical = {
+        pname: {
+            "file": str(spec.get("file", "")),
+            "kind": str(spec.get("kind", "")),
+            "source": str(spec.get("source", "")),
+            "views": spec.get("views") or [],
+            **(
+                {
+                    "fallbackSource": str(spec["fallbackSource"]),
+                    "fallbackViews": spec.get("fallbackViews") or [],
+                }
+                if spec.get("fallbackSource")
+                else {}
+            ),
+        }
+        for pname, spec in sorted((index_cfg.get("partitions") or {}).items())
+    }
+    payload = {
+        "schemaVersion": int(pinned_manifest["schemaVersion"]),
+        "minAppFormatVersion": int(pinned_manifest.get("minAppFormatVersion", pinned_manifest["schemaVersion"])),
+        "modelSha256": str(model_cfg["sha256"]).lower(),
+        "preprocessing": model_cfg.get("input") or {},
+        "dtype": str(index_cfg.get("dtype", "float16_le")),
+        "partitionViews": partitions_canonical,
+        "gameplayFormsSha256": gameplay_forms_sha,
+        "visionConfigSha256": vision_cfg_sha,
+    }
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return sha256_bytes(canonical), vision_cfg_sha, payload
+
+
+def evaluate_incremental_change(
+    prev_manifest: Optional[Dict[str, Any]],
+    expected_model_sha: str,
+    build_config_digest: str,
+    chaldea_files_digest: Optional[str] = None,
+    gallery_fingerprint: Optional[str] = None,
+    force: bool = False,
+) -> Tuple[bool, str]:
+    """Decide whether a new release bundle must be built and why."""
+    if force:
+        return True, "forced"
+    if prev_manifest is None:
+        return True, "no_previous_release"
+    prev_idx = prev_manifest.get("index") or {}
+    if str(prev_idx.get("modelSha256", "")).lower() != expected_model_sha.lower():
+        return True, "model_changed"
+    if str(prev_idx.get("buildConfigDigest", "")).lower() != build_config_digest.lower():
+        return True, "build_config_changed"
+    if gallery_fingerprint is not None:
+        if str(prev_idx.get("galleryFingerprint", "")).lower() != gallery_fingerprint.lower():
+            return True, "gallery_changed"
+        return False, "gallery_fingerprint_unchanged"
+    if chaldea_files_digest is not None:
+        if str(prev_idx.get("chaldeaFilesDigest", "")).lower() != chaldea_files_digest.lower():
+            return True, "chaldea_files_changed"
+        return False, "chaldea_files_unchanged"
+    return True, "unknown"
+
+
+def resolve_distinct_index_version(
+    date_part: str,
+    chaldea_timestamp: int,
+    build_config_digest: str,
+    prev_manifest: Optional[Dict[str, Any]],
+    explicit_index_version: Optional[str] = None,
+) -> str:
+    """Resolve a release index version, adding a short config hash suffix whenever a config-only update collides."""
+    if explicit_index_version:
+        return explicit_index_version
+    base_version = f"{date_part}.{chaldea_timestamp}" if chaldea_timestamp > 0 else date_part
+    if prev_manifest is None:
+        return base_version
+    prev_version = str((prev_manifest.get("index") or {}).get("version", ""))
+    if prev_version == base_version or prev_version.startswith(f"{base_version}.cfg"):
+        candidate = f"{base_version}.cfg{build_config_digest[:8]}"
+        if candidate != prev_version:
+            return candidate
+        return f"{base_version}.cfg{build_config_digest[:12]}"
+    return base_version
+
+
 def compute_chaldea_files_digest(version_data: Dict[str, Any]) -> Tuple[str, List[Dict[str, Any]]]:
     files = version_data.get("files") or {}
     relevant: List[Dict[str, Any]] = []
     for fname in sorted(files.keys()):
         entry = files[fname]
         key = str(entry.get("key", ""))
-        if key in ("servants", "craftEssences"):
+        if key in ("servants", "craftEssences", "baseTds", "baseSkills", "baseFunctions"):
             relevant.append(
                 {
                     "filename": str(entry.get("filename", fname)),
@@ -137,7 +251,7 @@ def fetch_chaldea_shards(
     chaldea_dir: Path,
     mirrors: List[str],
     offline: bool = False,
-) -> Tuple[Dict[str, Any], str, List[Path], List[Path]]:
+) -> Tuple[Dict[str, Any], str, List[Path], List[Path], Optional[Path], Optional[Path], Optional[Path]]:
     chaldea_dir.mkdir(parents=True, exist_ok=True)
     version_path = chaldea_dir / "version.json"
 
@@ -150,9 +264,20 @@ def fetch_chaldea_shards(
             digest = "offline"
         svt_files = sorted(chaldea_dir.glob("servants.*.json"))
         ce_files = sorted(chaldea_dir.glob("craftEssences.*.json"))
+        base_tds_path = chaldea_dir / "baseTds.json"
+        base_skills_path = chaldea_dir / "baseSkills.json"
+        base_funcs_path = chaldea_dir / "baseFunctions.json"
         if not svt_files or not ce_files:
             raise RuntimeError(f"Offline chaldea_dir missing servants.*.json or craftEssences.*.json: {chaldea_dir}")
-        return version_data, digest, svt_files, ce_files
+        return (
+            version_data,
+            digest,
+            svt_files,
+            ce_files,
+            base_tds_path if base_tds_path.is_file() else None,
+            base_skills_path if base_skills_path.is_file() else None,
+            base_funcs_path if base_funcs_path.is_file() else None,
+        )
 
     ver_urls = [f"{m.rstrip('/')}/version.json" for m in mirrors]
     raw_ver, _ = http_get_bytes(ver_urls, timeout=30)
@@ -184,15 +309,46 @@ def fetch_chaldea_shards(
 
     svt_files = sorted(p for p in fetched if p.name.startswith("servants."))
     ce_files = sorted(p for p in fetched if p.name.startswith("craftEssences."))
-    return version_data, digest, svt_files, ce_files
+    by_name = {p.name: p for p in fetched}
+    return (
+        version_data,
+        digest,
+        svt_files,
+        ce_files,
+        by_name.get("baseTds.json"),
+        by_name.get("baseSkills.json"),
+        by_name.get("baseFunctions.json"),
+    )
+
+
+def _load_id_map(path: Optional[Path], id_key: str = "id") -> Dict[int, Dict[str, Any]]:
+    if path is None or not path.is_file():
+        return {}
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    items = raw.values() if isinstance(raw, dict) else raw
+    out: Dict[int, Dict[str, Any]] = {}
+    for item in items:
+        if isinstance(item, dict) and item.get(id_key) is not None:
+            try:
+                out[int(item[id_key])] = item
+            except (TypeError, ValueError):
+                pass
+    return out
 
 
 def build_catalog_entries(
     svt_files: List[Path],
     ce_files: List[Path],
     max_ces: Optional[int] = None,
+    base_tds_path: Optional[Path] = None,
+    base_skills_path: Optional[Path] = None,
+    base_funcs_path: Optional[Path] = None,
 ) -> Tuple[List[Dict[str, Any]], str, Dict[str, Any]]:
     """Build deterministic canonical catalog covering ALL playable servants and ALL Craft Essences."""
+    tds_by_id = _load_id_map(base_tds_path, "id")
+    skills_by_id = _load_id_map(base_skills_path, "id")
+    funcs_by_id = _load_id_map(base_funcs_path, "funcId")
+    has_np_skill_metadata = bool(tds_by_id and skills_by_id and funcs_by_id)
     servants: List[Dict[str, Any]] = []
     for p in svt_files:
         d = json.loads(p.read_text(encoding="utf-8"))
@@ -212,6 +368,11 @@ def build_catalog_entries(
         name = str(s.get("name", entity_id))
         rarity = int(s.get("rarity", 0))
         collection_no = int(s.get("collectionNo", 0))
+        np_skill_changes = (
+            resolve_np_skill_changes(s, skills_by_id, funcs_by_id, tds_by_id)
+            if has_np_skill_metadata
+            else []
+        )
         extra_assets = s.get("extraAssets") or {}
         for source_key, id_prefix in (("faces", ""), ("status", "status_"), ("commands", "command_")):
             asset_group = extra_assets.get(source_key) or {}
@@ -233,24 +394,32 @@ def build_catalog_entries(
                     ascension=asc_val if isinstance(asc_val, int) else None,
                     servant_record=s,
                 )
+                np_card_type = resolve_np_card_type(
+                    servant_record=s,
+                    tds_by_id=tds_by_id,
+                    ascension=asc_val if isinstance(asc_val, int) else None,
+                )
                 if source_key == "faces" and rule_src.startswith("auto_") and entity_id not in seen_auto_entities:
                     seen_auto_entities.add(entity_id)
                     auto_multiform_entities.append({"entity_id": entity_id, "name": name, "reason": rule_src})
-                entries.append(
-                    {
-                        "id": item_id,
-                        "base_icon_id": base_icon_id,
-                        "entity_id": entity_id,
-                        "gameplay_form_id": form_id,
-                        "kind": "servant",
-                        "source": source_key,
-                        "asset_type": "ascension",
-                        "name": name,
-                        "rarity": rarity,
-                        "collection_no": collection_no,
-                        "url": str(url),
-                    }
-                )
+                entry = {
+                    "id": item_id,
+                    "base_icon_id": base_icon_id,
+                    "entity_id": entity_id,
+                    "gameplay_form_id": form_id,
+                    "kind": "servant",
+                    "source": source_key,
+                    "asset_type": "ascension",
+                    "name": name,
+                    "rarity": rarity,
+                    "collection_no": collection_no,
+                    "url": str(url),
+                }
+                if np_card_type is not None:
+                    entry["np_card_type"] = np_card_type
+                if np_skill_changes:
+                    entry["np_skill_changes"] = np_skill_changes
+                entries.append(entry)
 
             for cos_key in sorted(cos_map.keys(), key=lambda k: int(k) if str(k).isdigit() else 999999):
                 url = cos_map[cos_key]
@@ -265,25 +434,33 @@ def build_catalog_entries(
                     servant_record=s,
                     costume_key=str(cos_key),
                 )
+                np_card_type = resolve_np_card_type(
+                    servant_record=s,
+                    tds_by_id=tds_by_id,
+                    costume_key=str(cos_key),
+                )
                 if source_key == "faces" and "auto_costume" in rule_src:
                     auto_multiform_costumes.append(
                         {"id": item_id, "entity_id": entity_id, "name": name, "form_id": form_id, "reason": rule_src}
                     )
-                entries.append(
-                    {
-                        "id": item_id,
-                        "base_icon_id": base_icon_id,
-                        "entity_id": entity_id,
-                        "gameplay_form_id": form_id,
-                        "kind": "servant",
-                        "source": source_key,
-                        "asset_type": "costume",
-                        "name": name,
-                        "rarity": rarity,
-                        "collection_no": collection_no,
-                        "url": str(url),
-                    }
-                )
+                entry = {
+                    "id": item_id,
+                    "base_icon_id": base_icon_id,
+                    "entity_id": entity_id,
+                    "gameplay_form_id": form_id,
+                    "kind": "servant",
+                    "source": source_key,
+                    "asset_type": "costume",
+                    "name": name,
+                    "rarity": rarity,
+                    "collection_no": collection_no,
+                    "url": str(url),
+                }
+                if np_card_type is not None:
+                    entry["np_card_type"] = np_card_type
+                if np_skill_changes:
+                    entry["np_skill_changes"] = np_skill_changes
+                entries.append(entry)
 
     ces: List[Dict[str, Any]] = []
     for p in ce_files:
@@ -295,32 +472,48 @@ def build_catalog_entries(
 
     for c in ces:
         ce_id = int(c["id"])
-        equip_map = ((c.get("extraAssets") or {}).get("faces") or {}).get("equip") or {}
-        if not equip_map:
-            continue
-        first_key = sorted(equip_map.keys(), key=lambda k: int(k) if str(k).isdigit() else 999)[0]
-        url = equip_map[first_key]
-        if not url:
-            continue
         entity_id = f"ce_{ce_id}"
-        entries.append(
-            {
-                "id": entity_id,
-                "base_icon_id": entity_id,
-                "entity_id": entity_id,
-                "gameplay_form_id": entity_id,
-                "kind": "ce",
-                "source": "faces",
-                "asset_type": "ce",
-                "name": str(c.get("name", entity_id)),
-                "rarity": int(c.get("rarity", 0)),
-                "collection_no": int(c.get("collectionNo", 0)),
-                "url": str(url),
-            }
-        )
+        name = str(c.get("name", entity_id))
+        rarity = int(c.get("rarity", 0))
+        collection_no = int(c.get("collectionNo", 0))
+        extra_assets = c.get("extraAssets") or {}
+
+        for source_key, id_prefix in (("faces", ""), ("equipFace", "equipface_")):
+            equip_map = (extra_assets.get(source_key) or {}).get("equip") or {}
+            if not equip_map:
+                continue
+            first_key = sorted(equip_map.keys(), key=lambda k: int(k) if str(k).isdigit() else 999)[0]
+            url = equip_map[first_key]
+            if not url:
+                continue
+            entries.append(
+                {
+                    "id": f"{id_prefix}{entity_id}",
+                    "base_icon_id": entity_id,
+                    "entity_id": entity_id,
+                    "gameplay_form_id": entity_id,
+                    "kind": "ce",
+                    "source": source_key,
+                    "asset_type": "ce",
+                    "name": name,
+                    "rarity": rarity,
+                    "collection_no": collection_no,
+                    "url": str(url),
+                }
+            )
 
     fp_payload = [
-        (e["id"], e["entity_id"], e["gameplay_form_id"], e["kind"], e["source"], e["asset_type"], e["url"])
+        (
+            e["id"],
+            e["entity_id"],
+            e["gameplay_form_id"],
+            e["kind"],
+            e["source"],
+            e["asset_type"],
+            e["url"],
+            e.get("np_card_type"),
+            e.get("np_skill_changes") or None,
+        )
         for e in entries
     ]
     fingerprint = sha256_bytes(json.dumps(fp_payload, separators=(",", ":")).encode("utf-8"))
@@ -335,9 +528,12 @@ def build_catalog_entries(
         ),
         "servant_status_candidates": sum(1 for e in entries if e["source"] == "status"),
         "servant_command_candidates": sum(1 for e in entries if e["source"] == "commands"),
-        "ce_candidates": sum(1 for e in entries if e["kind"] == "ce"),
+        "ce_candidates": sum(1 for e in entries if e["kind"] == "ce" and e["source"] == "faces"),
+        "ce_equipface_candidates": sum(1 for e in entries if e["kind"] == "ce" and e["source"] == "equipFace"),
         "auto_detected_multiform_entities": auto_multiform_entities,
         "auto_detected_multiform_costumes": auto_multiform_costumes,
+        "has_np_skill_metadata": has_np_skill_metadata,
+        "np_skill_change_servants": len({e["entity_id"] for e in entries if e.get("np_skill_changes")}),
     }
     return entries, fingerprint, stats
 
@@ -436,15 +632,21 @@ def preprocess_rgb(img: Image.Image, input_size: int) -> np.ndarray:
     return (chw - IMAGENET_MEAN) / IMAGENET_STD
 
 
-def embed_batch(session: ort.InferenceSession, tensors: List[np.ndarray], batch_size: int = 64) -> np.ndarray:
+def embed_batch(
+    session: ort.InferenceSession,
+    tensors: List[np.ndarray],
+    batch_size: int = 64,
+    output_name: str = "embedding",
+) -> np.ndarray:
     if not tensors:
         return np.zeros((0, 128), dtype=np.float32)
     input_name = session.get_inputs()[0].name
-    output_name = session.get_outputs()[0].name
+    avail_outputs = [o.name for o in session.get_outputs()]
+    resolved_output = output_name if output_name in avail_outputs else avail_outputs[0]
     out: List[np.ndarray] = []
     for i in range(0, len(tensors), batch_size):
         batch = np.stack(tensors[i : i + batch_size], axis=0).astype(np.float32)
-        emb = session.run([output_name], {input_name: batch})[0].astype(np.float32)
+        emb = session.run([resolved_output], {input_name: batch})[0].astype(np.float32)
         norms = np.linalg.norm(emb, axis=1, keepdims=True)
         out.append(emb / np.clip(norms, 1e-8, None))
     return np.concatenate(out, axis=0)
@@ -507,6 +709,8 @@ def build_release_bundle(
     out_dir: Path,
     index_version: str,
     intra_threads: int = 4,
+    vision_config_path: Optional[Path] = DEFAULT_VISION_CONFIG_PATH,
+    has_np_skill_metadata: bool = False,
 ) -> Dict[str, Any]:
     t0 = time.perf_counter()
     model_cfg = pinned_manifest["model"]
@@ -526,16 +730,38 @@ def build_release_bundle(
     part_tensors: Dict[str, List[np.ndarray]] = {pname: [] for pname in part_specs}
     part_rows: Dict[str, List[Dict[str, Any]]] = {pname: [] for pname in part_specs}
 
-    # Index partitions by (kind, source) for O(1) routing during image preprocessing
-    route_map: Dict[Tuple[str, str], List[Tuple[str, Dict[str, Any]]]] = {}
+    # Index partitions by (kind, source) for O(1) routing during image preprocessing.
+    # Also track primary entities per partition so optional `fallbackSource` + `fallbackViews`
+    # seamlessly cover any entity whose primary source asset (e.g. `equipFace`) is absent.
+    route_map: Dict[Tuple[str, str], List[Tuple[str, List[Dict[str, Any]], bool]]] = {}
+    primary_entities_by_part: Dict[str, set] = {pname: set() for pname in part_specs}
     for pname, pspec in part_specs.items():
-        rkey = (str(pspec["kind"]), str(pspec.get("source", "faces")))
-        route_map.setdefault(rkey, []).append((pname, pspec))
+        kind = str(pspec["kind"])
+        src = str(pspec.get("source", "faces"))
+        route_map.setdefault((kind, src), []).append((pname, list(pspec["views"]), False))
+        fb_src = pspec.get("fallbackSource")
+        fb_views = pspec.get("fallbackViews")
+        if fb_src and fb_views:
+            route_map.setdefault((kind, str(fb_src)), []).append((pname, list(fb_views), True))
+
+    for e in entries:
+        ekind = str(e["kind"])
+        esrc = str(e.get("source", "faces"))
+        for pname, _, is_fallback in route_map.get((ekind, esrc), ()):
+            if not is_fallback:
+                primary_entities_by_part[pname].add(e["entity_id"])
 
     for e in entries:
         rkey = (str(e["kind"]), str(e.get("source", "faces")))
         targets = route_map.get(rkey)
         if not targets:
+            continue
+        active_targets = [
+            (pname, views)
+            for pname, views, is_fallback in targets
+            if (not is_fallback) or (e["entity_id"] not in primary_entities_by_part[pname])
+        ]
+        if not active_targets:
             continue
         rgb = load_rgb_image(e["local_path"])
         base_meta = {
@@ -548,9 +774,13 @@ def build_release_bundle(
             "asset_type": e.get("asset_type", e["kind"]),
             "name": e["name"],
         }
+        if e.get("np_card_type"):
+            base_meta["np_card_type"] = e["np_card_type"]
+        if e.get("np_skill_changes"):
+            base_meta["np_skill_changes"] = e["np_skill_changes"]
         full_t_cache: Optional[np.ndarray] = None
-        for pname, pspec in targets:
-            for v in pspec["views"]:
+        for pname, views in active_targets:
+            for v in views:
                 box = list(v["box"])
                 if box == [0.0, 0.0, 1.0, 1.0]:
                     if full_t_cache is None:
@@ -599,6 +829,7 @@ def build_release_bundle(
 
     built_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     schema_ver = int(pinned_manifest["schemaVersion"])
+    build_config_digest, vision_cfg_sha, _ = compute_build_config_digest(pinned_manifest, vision_config_path)
     index_manifest = {
         "schema_version": schema_ver,
         "index_version": index_version,
@@ -610,7 +841,10 @@ def build_release_bundle(
         "chaldea_utc": str(chaldea_version.get("utc", "")),
         "chaldea_files_digest": chaldea_files_digest,
         "gallery_fingerprint": gallery_fingerprint,
+        "build_config_digest": build_config_digest,
+        "vision_config_sha256": vision_cfg_sha,
         "preprocessing": model_cfg["input"],
+        "has_np_skill_metadata": bool(has_np_skill_metadata),
         "total_vectors": total_vectors,
         "total_index_bytes": total_index_bytes,
         "total_index_mb": round(total_index_bytes / (1024.0 ** 2), 4),
@@ -620,6 +854,14 @@ def build_release_bundle(
     index_manifest_path.write_text(json.dumps(index_manifest, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
 
     sanity = sanity_check_index(index_dir, index_manifest, expected_model_sha, list(part_specs.keys()))
+
+    # Optionally include calibrated vision_config.json inside the deterministic index ZIP for OTA delivery
+    if vision_config_path is not None and vision_config_path.is_file():
+        parsed_cfg = json.loads(vision_config_path.read_text(encoding="utf-8"))
+        if not isinstance(parsed_cfg, dict):
+            raise ValueError(f"vision_config.json must be a JSON object: {vision_config_path}")
+        (index_dir / "vision_config.json").write_bytes(vision_config_path.read_bytes())
+        archive_files.append("vision_config.json")
 
     # Package deterministic ZIP archive (flat file list for safe extraction)
     model_major = str(model_cfg["version"]).split(".")[0] or "v2"
@@ -656,6 +898,7 @@ def build_release_bundle(
             "mirrors": model_cfg["mirrors"],
             "input": model_cfg["input"],
             "output": model_cfg["output"],
+            **({"auxOutput": model_cfg["auxOutput"]} if model_cfg.get("auxOutput") else {}),
         },
         "index": {
             "version": index_version,
@@ -664,6 +907,8 @@ def build_release_bundle(
             "chaldeaUtc": str(chaldea_version.get("utc", "")),
             "chaldeaFilesDigest": chaldea_files_digest,
             "galleryFingerprint": gallery_fingerprint,
+            "buildConfigDigest": build_config_digest,
+            "visionConfigSha256": vision_cfg_sha,
             "assetName": zip_name,
             "assetUrl": asset_url,
             "bytes": zip_bytes,
@@ -705,6 +950,170 @@ def build_release_bundle(
     }
 
 
+def load_previous_index_manifest(
+    prev_manifest: Optional[Dict[str, Any]],
+    prev_index_manifest_path: Optional[Path] = None,
+    timeout: int = 60,
+) -> Optional[Dict[str, Any]]:
+    """Load the previous release's `index_manifest.json` (local file/zip or remote release ZIP) for catalog diffing."""
+    if prev_index_manifest_path is not None and prev_index_manifest_path.is_file():
+        if prev_index_manifest_path.suffix.lower() == ".zip":
+            with zipfile.ZipFile(prev_index_manifest_path, "r") as zf:
+                return json.loads(zf.read("index_manifest.json").decode("utf-8"))
+        return json.loads(prev_index_manifest_path.read_text(encoding="utf-8"))
+    if not prev_manifest:
+        return None
+    asset_url = str((prev_manifest.get("index") or {}).get("assetUrl") or "").strip()
+    if not (asset_url.startswith("http://") or asset_url.startswith("https://")):
+        return None
+    try:
+        raw_zip, _ = http_get_bytes([asset_url], timeout=timeout, retries=2)
+        with zipfile.ZipFile(io.BytesIO(raw_zip), "r") as zf:
+            return json.loads(zf.read("index_manifest.json").decode("utf-8"))
+    except Exception:
+        return None
+
+
+def _numeric_id_key(entity_id: str) -> Tuple[int, str]:
+    digits = "".join(ch for ch in entity_id if ch.isdigit())
+    return (int(digits) if digits else 0, entity_id)
+
+
+def diff_catalog_entities(
+    prev_index_manifest: Optional[Dict[str, Any]],
+    new_index_manifest: Dict[str, Any],
+) -> Dict[str, List[Tuple[str, str]]]:
+    """Return newly added servants, costumes, and Craft Essences between two `index_manifest.json` snapshots."""
+    if prev_index_manifest is None:
+        return {"servants": [], "costumes": [], "ces": []}
+
+    def extract_entities(idx_manifest: Dict[str, Any], part_key: str) -> Dict[str, str]:
+        rows = ((idx_manifest.get("partitions") or {}).get(part_key) or {}).get("rows") or []
+        out: Dict[str, str] = {}
+        for r in rows:
+            eid = str(r.get("entity_id") or "").strip()
+            if eid and eid not in out:
+                out[eid] = str(r.get("name") or eid).strip()
+        return out
+
+    def extract_costumes(idx_manifest: Dict[str, Any]) -> Dict[str, str]:
+        rows = ((idx_manifest.get("partitions") or {}).get("servant_square") or {}).get("rows") or []
+        out: Dict[str, str] = {}
+        for r in rows:
+            if str(r.get("asset_type") or "") != "costume":
+                continue
+            bid = str(r.get("base_icon_id") or r.get("id") or "").strip()
+            if bid and bid not in out:
+                out[bid] = str(r.get("name") or bid).strip()
+        return out
+
+    prev_svts = extract_entities(prev_index_manifest, "servant_square")
+    new_svts = extract_entities(new_index_manifest, "servant_square")
+    prev_ces = extract_entities(prev_index_manifest, "ce_square")
+    new_ces = extract_entities(new_index_manifest, "ce_square")
+    prev_cos = extract_costumes(prev_index_manifest)
+    new_cos = extract_costumes(new_index_manifest)
+
+    added_svts = sorted(
+        [(eid, name) for eid, name in new_svts.items() if eid not in prev_svts],
+        key=lambda x: _numeric_id_key(x[0]),
+    )
+    added_cos = sorted(
+        [(bid, name) for bid, name in new_cos.items() if bid not in prev_cos],
+        key=lambda x: _numeric_id_key(x[0]),
+    )
+    added_ces = sorted(
+        [(eid, name) for eid, name in new_ces.items() if eid not in prev_ces],
+        key=lambda x: _numeric_id_key(x[0]),
+    )
+    return {"servants": added_svts, "costumes": added_cos, "ces": added_ces}
+
+
+def _format_entity_list_zh(title: str, items: List[Tuple[str, str]], collapse_threshold: int = 40) -> List[str]:
+    if not items:
+        return []
+    lines = [f"### {title}（共 {len(items)} 项）", ""]
+    bullet_lines = [f"- **{name}**（`{eid}`）" for eid, name in items]
+    if len(items) > collapse_threshold:
+        lines.append(f"<details><summary>展开查看全部 {len(items)} 项</summary>")
+        lines.append("")
+        lines.extend(bullet_lines)
+        lines.append("")
+        lines.append("</details>")
+    else:
+        lines.extend(bullet_lines)
+    lines.append("")
+    return lines
+
+
+def render_release_notes_zh(
+    pinned_manifest: Dict[str, Any],
+    result: Dict[str, Any],
+    new_index_manifest: Dict[str, Any],
+    prev_manifest: Optional[Dict[str, Any]] = None,
+    prev_index_manifest: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Render Chinese GitHub Release notes including newly added servants, costumes, and CEs."""
+    model_cfg = pinned_manifest["model"]
+    model_ver = str(model_cfg.get("version", ""))
+    hf_repo = str(model_cfg.get("hfRepo", "heptagon196/fgaa-models"))
+    hf_tag = str(model_cfg.get("hfTag", ""))
+    model_file = str(model_cfg.get("filename", ""))
+    idx_ver = str(result.get("index_version", ""))
+    zip_name = str(result.get("zip_name", ""))
+    zip_mb = float(result.get("zip_mb", 0.0))
+    total_vecs = int(result.get("total_vectors", 0))
+    sanity = result.get("sanity") or {}
+
+    svt_sq_n = int((sanity.get("servant_square") or {}).get("rows", 0))
+    ce_sq_n = int((sanity.get("ce_square") or {}).get("rows", 0))
+    ce_st_n = int((sanity.get("ce_strip") or {}).get("rows", 0))
+    st_n = int((sanity.get("servant_status") or {}).get("rows", 0))
+    cmd_n = int((sanity.get("servant_command") or {}).get("rows", 0))
+
+    lines: List[str] = [
+        "本 Release 由上游 [Chaldea Data](https://github.com/chaldea-center/chaldea-data) 与 [Atlas Academy](https://atlasacademy.io/) 官方素材自动构建，提供 FGAA 视觉识别引擎所需的 **5 分区 FP16 向量索引**。",
+        "",
+        "## 版本概览",
+        "",
+        f"- **索引版本**：`{idx_ver}`",
+        f"- **绑定模型**：[`{hf_repo}`](https://huggingface.co/{hf_repo}) · `{model_ver}`（Tag `{hf_tag}`，`{model_file}`）",
+        f"- **总向量数**：`{total_vecs:,}`（ZIP 压缩包 `{zip_name}`，约 `{zip_mb:.2f} MiB`）",
+        f"- **分区明细**：`servant_square` `{svt_sq_n:,}` · `ce_square` `{ce_sq_n:,}` · `ce_strip` `{ce_st_n:,}` · `servant_status` `{st_n:,}` · `servant_command` `{cmd_n:,}`",
+        "- **数据来源**：[chaldea-center/chaldea-data](https://github.com/chaldea-center/chaldea-data)（`https://data.chaldea.center`）· [Atlas Academy](https://atlasacademy.io/)",
+        "",
+        "## 本次新增内容",
+        "",
+    ]
+
+    if prev_index_manifest is None:
+        lines.append("- 当前为该索引通道基线发布（或未获取到上一版索引明细），已全量收录上述从者、灵衣与概念礼装。")
+        lines.append("")
+    else:
+        diff = diff_catalog_entities(prev_index_manifest, new_index_manifest)
+        prev_ver = str(((prev_manifest or {}).get("index") or {}).get("version") or prev_index_manifest.get("index_version") or "")
+        if prev_ver:
+            lines.append(f"> 对比上一版本：`{prev_ver}`")
+            lines.append("")
+        if not diff["servants"] and not diff["costumes"] and not diff["ces"]:
+            lines.append("- 相比上一版本**无新增从者、灵衣或礼装**（本次为模型权重 / 索引视角 / 校准配置更新）。")
+            lines.append("")
+        else:
+            lines.extend(_format_entity_list_zh("新增从者", diff["servants"]))
+            lines.extend(_format_entity_list_zh("新增灵衣", diff["costumes"]))
+            lines.extend(_format_entity_list_zh("新增概念礼装", diff["ces"]))
+
+    lines.extend([
+        "## 发布产物",
+        "",
+        "- `avatar-vision-manifest.json`：OTA 元数据与 SHA-256 校验清单",
+        f"- `{zip_name}`：5 分区 FP16 向量索引压缩包（含 `vision_config.json`）",
+        "- `SHA256SUMS.txt`：产物校验和",
+        "",
+    ])
+    return "\n".join(lines)
+
+
 def write_github_outputs(path: Optional[Path], values: Dict[str, Any]) -> None:
     if path is None:
         return
@@ -728,76 +1137,120 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--max-ces", type=int, default=None, help="Optional cap on CEs (for fast local smoke tests)")
     parser.add_argument("--index-version", default=None, help="Override version label (default YYYYMMDD.<chaldea_ts>)")
     parser.add_argument("--threads", type=int, default=4, help="ONNX Runtime intra-op CPU threads")
+    parser.add_argument(
+        "--vision-config",
+        type=Path,
+        default=DEFAULT_VISION_CONFIG_PATH,
+        help="Optional vision_config.json to embed in the index ZIP for OTA delivery",
+    )
+    parser.add_argument(
+        "--prev-index-manifest",
+        type=Path,
+        default=None,
+        help="Optional previous index_manifest.json (or release .zip) for diffing newly added servants/CEs",
+    )
+    parser.add_argument(
+        "--release-notes-out",
+        type=Path,
+        default=None,
+        help="Optional path to write Chinese Markdown release notes (defaults to <out-dir>/release-notes.md)",
+    )
     parser.add_argument("--github-output", type=Path, default=None, help="Path to $GITHUB_OUTPUT file")
     args = parser.parse_args(argv)
 
     pinned = json.loads(args.manifest.read_text(encoding="utf-8"))
     expected_model_sha = str(pinned["model"]["sha256"]).lower()
-    prev = None if args.force else load_previous_manifest(args.prev_manifest)
+    build_config_digest, vision_cfg_sha, _ = compute_build_config_digest(pinned, args.vision_config)
+    prev_for_notes = load_previous_manifest(args.prev_manifest) if args.prev_manifest else None
+    prev = None if args.force else prev_for_notes
     chaldea_mirrors = list(pinned["index"]["chaldeaDataMirrors"])
     asset_mirrors = list(pinned["index"]["atlasAssetMirrors"])
 
-    # Stage 1: fast version.json check when online
+    # Stage 1: fast version.json + build-config check when online
     if not args.offline and prev is not None:
         ver_urls = [f"{m.rstrip('/')}/version.json" for m in chaldea_mirrors]
         raw_ver, _ = http_get_bytes(ver_urls, timeout=30)
         ver_data = json.loads(raw_ver.decode("utf-8"))
         chaldea_digest, _ = compute_chaldea_files_digest(ver_data)
-        prev_idx = prev.get("index") or {}
-        if (
-            str(prev_idx.get("chaldeaFilesDigest", "")).lower() == chaldea_digest
-            and str(prev_idx.get("modelSha256", "")).lower() == expected_model_sha
-        ):
+        stage1_changed, stage1_reason = evaluate_incremental_change(
+            prev_manifest=prev,
+            expected_model_sha=expected_model_sha,
+            build_config_digest=build_config_digest,
+            chaldea_files_digest=chaldea_digest,
+            force=args.force,
+        )
+        if not stage1_changed:
             summary = {
                 "changed": False,
                 "stage": 1,
-                "reason": "chaldea_files_unchanged",
+                "reason": stage1_reason,
                 "chaldea_timestamp": ver_data.get("timestamp", 0),
                 "chaldea_files_digest": chaldea_digest,
+                "build_config_digest": build_config_digest,
+                "vision_config_sha256": vision_cfg_sha,
             }
             print(json.dumps(summary, ensure_ascii=False, indent=2))
-            write_github_outputs(args.github_output, {"changed": False, "reason": "chaldea_files_unchanged"})
+            write_github_outputs(args.github_output, {"changed": False, "reason": stage1_reason})
             return 0
 
-    # Stage 2: download/read servants.* & craftEssences.*, compute gallery fingerprint
-    ver_data, chaldea_digest, svt_files, ce_files = fetch_chaldea_shards(
+    # Stage 2: download/read servants.*, craftEssences.*, baseTds/Skills/Functions, compute gallery + build-config fingerprint
+    ver_data, chaldea_digest, svt_files, ce_files, base_tds_path, base_skills_path, base_funcs_path = fetch_chaldea_shards(
         chaldea_dir=args.chaldea_dir,
         mirrors=chaldea_mirrors,
         offline=args.offline,
     )
-    entries, gallery_fp, catalog_stats = build_catalog_entries(svt_files, ce_files, max_ces=args.max_ces)
-    if prev is not None:
-        prev_idx = prev.get("index") or {}
-        if (
-            str(prev_idx.get("galleryFingerprint", "")).lower() == gallery_fp
-            and str(prev_idx.get("modelSha256", "")).lower() == expected_model_sha
-        ):
-            summary = {
-                "changed": False,
-                "stage": 2,
-                "reason": "gallery_fingerprint_unchanged",
-                "chaldea_timestamp": ver_data.get("timestamp", 0),
-                "chaldea_files_digest": chaldea_digest,
-                "gallery_fingerprint": gallery_fp,
-                **catalog_stats,
-            }
-            print(json.dumps(summary, ensure_ascii=False, indent=2))
-            write_github_outputs(args.github_output, {"changed": False, "reason": "gallery_fingerprint_unchanged"})
-            return 0
+    entries, gallery_fp, catalog_stats = build_catalog_entries(
+        svt_files,
+        ce_files,
+        max_ces=args.max_ces,
+        base_tds_path=base_tds_path,
+        base_skills_path=base_skills_path,
+        base_funcs_path=base_funcs_path,
+    )
+    stage2_changed, stage2_reason = evaluate_incremental_change(
+        prev_manifest=prev,
+        expected_model_sha=expected_model_sha,
+        build_config_digest=build_config_digest,
+        gallery_fingerprint=gallery_fp,
+        force=args.force,
+    )
+    if not stage2_changed:
+        summary = {
+            "changed": False,
+            "stage": 2,
+            "reason": stage2_reason,
+            "chaldea_timestamp": ver_data.get("timestamp", 0),
+            "chaldea_files_digest": chaldea_digest,
+            "gallery_fingerprint": gallery_fp,
+            "build_config_digest": build_config_digest,
+            "vision_config_sha256": vision_cfg_sha,
+            **catalog_stats,
+        }
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+        write_github_outputs(args.github_output, {"changed": False, "reason": stage2_reason})
+        return 0
 
     date_part = datetime.now(timezone.utc).strftime("%Y%m%d")
     ts_part = int(ver_data.get("timestamp", 0))
-    index_version = args.index_version or (f"{date_part}.{ts_part}" if ts_part > 0 else date_part)
+    index_version = resolve_distinct_index_version(
+        date_part=date_part,
+        chaldea_timestamp=ts_part,
+        build_config_digest=build_config_digest,
+        prev_manifest=prev,
+        explicit_index_version=args.index_version,
+    )
 
     if args.check_only:
         summary = {
             "changed": True,
             "stage": 2,
-            "reason": "forced" if args.force else ("no_previous_release" if prev is None else "gallery_changed"),
+            "reason": stage2_reason,
             "index_version": index_version,
             "chaldea_timestamp": ts_part,
             "chaldea_files_digest": chaldea_digest,
             "gallery_fingerprint": gallery_fp,
+            "build_config_digest": build_config_digest,
+            "vision_config_sha256": vision_cfg_sha,
             **catalog_stats,
         }
         print(json.dumps(summary, ensure_ascii=False, indent=2))
@@ -805,8 +1258,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             args.github_output,
             {
                 "changed": True,
+                "reason": stage2_reason,
                 "index_version": index_version,
                 "gallery_fingerprint": gallery_fp,
+                "build_config_digest": build_config_digest,
             },
         )
         return 0
@@ -833,10 +1288,30 @@ def main(argv: Optional[List[str]] = None) -> int:
         out_dir=args.out_dir,
         index_version=index_version,
         intra_threads=args.threads,
+        vision_config_path=args.vision_config,
+        has_np_skill_metadata=bool(catalog_stats.get("has_np_skill_metadata")),
     )
     result["icons_downloaded"] = dl_count
     result["icons_missing"] = missing_count
     result["catalog"] = catalog_stats
+
+    new_index_manifest = json.loads((args.out_dir / "index" / "index_manifest.json").read_text(encoding="utf-8"))
+    prev_index_manifest = load_previous_index_manifest(
+        prev_manifest=prev_for_notes,
+        prev_index_manifest_path=args.prev_index_manifest,
+    )
+    notes_md = render_release_notes_zh(
+        pinned_manifest=pinned,
+        result=result,
+        new_index_manifest=new_index_manifest,
+        prev_manifest=prev_for_notes,
+        prev_index_manifest=prev_index_manifest,
+    )
+    notes_path = args.release_notes_out or (args.out_dir / "release-notes.md")
+    notes_path.parent.mkdir(parents=True, exist_ok=True)
+    notes_path.write_text(notes_md, encoding="utf-8")
+    result["release_notes_path"] = str(notes_path)
+
     print(json.dumps(result, ensure_ascii=False, indent=2))
     write_github_outputs(
         args.github_output,
@@ -844,6 +1319,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             "changed": True,
             "index_version": index_version,
             "zip_name": result["zip_name"],
+            "release_notes_path": str(notes_path),
             "total_vectors": result["total_vectors"],
             "servant_ascension_count": sum(
                 1 for e in deduped if e.get("source") == "faces" and e.get("asset_type") == "ascension"

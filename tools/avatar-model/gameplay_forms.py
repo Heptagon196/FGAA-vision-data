@@ -353,3 +353,247 @@ def resolve_gameplay_form_id(
 
     # 5. Default: single-form entity (cosmetic costumes map cleanly to entity_id with their own icon vector)
     return entity_id, "single_form"
+
+
+def _normalize_np_card_type(raw: Any) -> Optional[str]:
+    """Normalize Chaldea/Atlas NP card identifier (`1`/`2`/`3` or string) to `'arts'|'buster'|'quick'`."""
+    if raw is None:
+        return None
+    if isinstance(raw, int):
+        return {1: "arts", 2: "buster", 3: "quick"}.get(raw)
+    s = str(raw).strip().lower()
+    if s in ("1", "arts"):
+        return "arts"
+    if s in ("2", "buster"):
+        return "buster"
+    if s in ("3", "quick"):
+        return "quick"
+    return None
+
+
+def resolve_np_card_type(
+    servant_record: Dict[str, Any],
+    tds_by_id: Dict[int, Dict[str, Any]],
+    ascension: Optional[int] = None,
+    costume_key: Optional[str] = None,
+) -> Optional[str]:
+    """Resolve the default battle-entry NP card color (`'arts' | 'buster' | 'quick'`) for a servant appearance.
+
+    Handles ascension/costume-bound NP switches (e.g. Mélusine Asc1/2 Arts -> Asc3/Cos13 Buster,
+    Ptolemaios Asc1/2 Buster -> Asc3/4 Arts) via `releaseConditions[condType=equipWithTargetCostume]`,
+    while ignoring skill-switched temporary alternate NPs (`priority is None` or `num >= 90`,
+    such as Emiya / Space Ishtar / BB Dubai / Mash Paladin Sword NP).
+    """
+    nps = servant_record.get("noblePhantasms") or []
+    if not isinstance(nps, list) or not nps:
+        return None
+
+    base_nps = [
+        np for np in nps
+        if isinstance(np, dict) and np.get("priority") is not None and int(np.get("num") or 1) < 90
+    ]
+    if not base_nps:
+        base_nps = [
+            np for np in nps
+            if isinstance(np, dict) and int(np.get("num") or np.get("npNum") or 1) < 90
+        ]
+    if not base_nps:
+        return None
+
+    svt_id = servant_record.get("id")
+    active_cond_nums: set[int] = set()
+    if costume_key is not None:
+        profile_costumes = (servant_record.get("profile") or {}).get("costume") or {}
+        cos_meta = profile_costumes.get(str(costume_key))
+        if isinstance(cos_meta, dict) and cos_meta.get("id") is not None:
+            try:
+                active_cond_nums.add(int(cos_meta["id"]))
+            except (TypeError, ValueError):
+                pass
+    elif isinstance(ascension, int):
+        active_cond_nums.add(ascension)
+        # In FGO, Ascension 4 uses Stage 3's battle sprite and ascension-bound kit/NP.
+        if ascension == 4:
+            active_cond_nums.add(3)
+
+    matched_conditional: List[Dict[str, Any]] = []
+    unconditional: List[Dict[str, Any]] = []
+    for np in base_nps:
+        rel_conds = np.get("releaseConditions") or []
+        costume_conds = [
+            c for c in rel_conds
+            if isinstance(c, dict) and c.get("condType") == "equipWithTargetCostume"
+        ]
+        if not costume_conds:
+            unconditional.append(np)
+            continue
+        groups: Dict[int, List[Dict[str, Any]]] = {}
+        for c in costume_conds:
+            groups.setdefault(int(c.get("condGroup") or 0), []).append(c)
+        matched = False
+        for grp in groups.values():
+            if all(
+                (svt_id is None or c.get("condTargetId") in (None, svt_id))
+                and c.get("condNum") is not None
+                and int(c["condNum"]) in active_cond_nums
+                for c in grp
+            ):
+                matched = True
+                break
+        if matched:
+            matched_conditional.append(np)
+
+    candidates = matched_conditional or unconditional or base_nps
+    chosen = max(candidates, key=lambda np: int(np.get("priority") or 0))
+    raw_card = chosen.get("card")
+    if raw_card is None and chosen.get("id") is not None:
+        try:
+            td = tds_by_id.get(int(chosen["id"])) or {}
+            raw_card = td.get("card")
+        except (TypeError, ValueError):
+            raw_card = None
+    return _normalize_np_card_type(raw_card)
+
+
+_TD_TYPE_CHANGE_BUFF_TO_CARD: Dict[str, str] = {
+    "tdtypechangearts": "arts",
+    "tdtypechangebuster": "buster",
+    "tdtypechangequick": "quick",
+}
+_FGO_TD_CHOICE_ORDER = ("quick", "arts", "buster")
+
+
+def resolve_np_skill_changes(
+    servant_record: Dict[str, Any],
+    skills_by_id: Dict[int, Dict[str, Any]],
+    funcs_by_id: Dict[int, Dict[str, Any]],
+    tds_by_id: Dict[int, Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Extract deterministic NP-card-color-changing skills for a servant from Chaldea master data.
+
+    Returns a sorted list of `{"skill": 1..3, "turns": int, "choices": ["quick"|"arts"|"buster", ...]}`
+    entries strictly in FGO's left-to-right choice dialog order:
+      - Standard `tdTypeChange` dialog (Emiya S3, Space Ishtar S2): sorted by `["quick", "arts", "buster"]`
+        matching FGO's `TdTypeChangeSelector`.
+      - Explicit `script.selectTreasureDeviceInfo`: left-to-right order of `treasureDevices`, using each
+        referenced TD's real card color in `baseTds.json`.
+      - Explicit `script.SelectAddInfo`: left-to-right order of `btn` (`ActSelectIndex = 0..k-1`).
+    Skills whose options never alter the NP card color (e.g. BB Dubai AoE/Support both Arts,
+    UDK-Barghest AoE/ST both Arts, Kukulkan star choice) are excluded so callers know with certainty
+    that casting them requires zero details-dialog reads.
+    """
+    if not skills_by_id or not funcs_by_id:
+        return []
+
+    nps = servant_record.get("noblePhantasms") or []
+    all_np_cards = set()
+    for np in nps:
+        if not isinstance(np, dict):
+            continue
+        raw_c = np.get("card")
+        if raw_c is None and np.get("id") is not None:
+            try:
+                raw_c = (tds_by_id.get(int(np["id"])) or {}).get("card")
+            except (TypeError, ValueError):
+                raw_c = None
+        c = _normalize_np_card_type(raw_c)
+        if c:
+            all_np_cards.add(c)
+    # If all noblePhantasms of this servant share a single card color, no skill can change NP card color.
+    if len(all_np_cards) <= 1:
+        return []
+
+    base_card = resolve_np_card_type(servant_record, tds_by_id, ascension=1)
+
+    # Group servant skill references by slot number (1..3), checking highest-priority entries first
+    by_slot: Dict[int, List[Dict[str, Any]]] = {}
+    for skref in servant_record.get("skills") or []:
+        if not isinstance(skref, dict):
+            continue
+        num = skref.get("num") or skref.get("skillNum")
+        if isinstance(num, int) and 1 <= num <= 3 and skref.get("id") is not None:
+            by_slot.setdefault(num, []).append(skref)
+
+    rules: List[Dict[str, Any]] = []
+    for slot_num in sorted(by_slot.keys()):
+        slot_refs = sorted(by_slot[slot_num], key=lambda r: int(r.get("priority") or 0), reverse=True)
+        for skref in slot_refs:
+            try:
+                sk = skills_by_id.get(int(skref["id"]))
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(sk, dict):
+                continue
+
+            fns = sk.get("functions") or []
+            has_td_choice_dialog = False
+            choice_turns: Optional[int] = None
+            actset_cards: Dict[int, str] = {}
+            select_idx_cards: Dict[int, Tuple[str, int]] = {}
+            unconditional_card: Optional[Tuple[str, int]] = None
+
+            for fn_ref in fns:
+                if not isinstance(fn_ref, dict) or fn_ref.get("funcId") is None:
+                    continue
+                fobj = funcs_by_id.get(int(fn_ref["funcId"]))
+                if not isinstance(fobj, dict):
+                    continue
+                sv0 = (fn_ref.get("svals") or [{}])[0]
+                turns = int(sv0.get("Turn") or 1)
+                for b in fobj.get("buffs") or []:
+                    bt = str(b.get("type") or "").strip().lower()
+                    if bt == "tdtypechange":
+                        has_td_choice_dialog = True
+                        choice_turns = turns
+                    elif bt in _TD_TYPE_CHANGE_BUFF_TO_CARD:
+                        card = _TD_TYPE_CHANGE_BUFF_TO_CARD[bt]
+                        if sv0.get("ActSet") is not None:
+                            actset_cards[int(sv0["ActSet"])] = card
+                            if choice_turns is None:
+                                choice_turns = turns
+                        elif sv0.get("ActSelectIndex") is not None:
+                            select_idx_cards[int(sv0["ActSelectIndex"])] = (card, turns)
+                        else:
+                            unconditional_card = (card, turns)
+
+            scr = sk.get("script") or {}
+            choices: List[str] = []
+            turns_out = choice_turns if choice_turns is not None else 1
+
+            if has_td_choice_dialog:
+                sel_td_info = scr.get("selectTreasureDeviceInfo")
+                if isinstance(sel_td_info, list) and sel_td_info and isinstance(sel_td_info[0], dict):
+                    for td_opt in sel_td_info[0].get("treasureDevices") or []:
+                        c = None
+                        if isinstance(td_opt, dict):
+                            if td_opt.get("id") is not None:
+                                td_rec = tds_by_id.get(int(td_opt["id"])) or {}
+                                c = _normalize_np_card_type(td_rec.get("card"))
+                            if c is None:
+                                c = _normalize_np_card_type(td_opt.get("type"))
+                        if c:
+                            choices.append(c)
+                else:
+                    # Standard FGO TdTypeChangeSelector orders buttons left-to-right as Quick -> Arts -> Buster
+                    avail = set(actset_cards.values())
+                    choices = [c for c in _FGO_TD_CHOICE_ORDER if c in avail]
+            elif select_idx_cards and isinstance(scr.get("SelectAddInfo"), list) and scr["SelectAddInfo"]:
+                btns = scr["SelectAddInfo"][0].get("btn") or []
+                if btns:
+                    for idx in range(len(btns)):
+                        if idx in select_idx_cards:
+                            c, t = select_idx_cards[idx]
+                            choices.append(c)
+                            turns_out = t
+                        elif base_card is not None:
+                            choices.append(base_card)
+            elif unconditional_card is not None:
+                c, t = unconditional_card
+                choices = [c]
+                turns_out = t
+
+            if choices and any(c != base_card for c in choices):
+                rules.append({"skill": slot_num, "turns": int(turns_out), "choices": choices})
+                break
+
+    return rules

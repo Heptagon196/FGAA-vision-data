@@ -25,13 +25,14 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST_PATH = ROOT / "resources/avatar-model/manifest.json"
+DEFAULT_VISION_CONFIG_PATH = ROOT / "resources/avatar-model/vision_config.json"
 DEFAULT_CACHE_DIR = ROOT / ".cache/avatar-model-source"
 DEFAULT_TARGETS = (
     ROOT / "resources/mxu/resource/model/avatar",
     ROOT / "resources/maa/model/avatar",
 )
-SUPPORTED_SCHEMA_VERSION = 2
-USER_AGENT = "FGAA-AvatarModelRestore/2.0"
+SUPPORTED_SCHEMA_VERSION = 3
+USER_AGENT = "FGAA-AvatarModelRestore/3.0"
 
 
 def sha256_file(path: Path) -> str:
@@ -140,12 +141,21 @@ def restore_model(
         write_atomic(cache_path, data)
         source_desc = used_url
 
-    # 2. Copy atomically into all target directories
+    # 2. Copy atomically into all target directories (alongside default vision_config.json if present)
     model_bytes = cache_path.read_bytes()
+    vision_cfg_bytes = (
+        DEFAULT_VISION_CONFIG_PATH.read_bytes()
+        if DEFAULT_VISION_CONFIG_PATH.is_file()
+        else None
+    )
     for target in targets:
         dest = target / filename
         if not is_valid_file(dest, expected_bytes, expected_sha256):
             write_atomic(dest, model_bytes)
+        if vision_cfg_bytes is not None:
+            cfg_dest = target / "vision_config.json"
+            if not cfg_dest.is_file() or cfg_dest.read_bytes() != vision_cfg_bytes:
+                write_atomic(cfg_dest, vision_cfg_bytes)
 
     print(f"Restored {filename} ({expected_bytes} B, sha256={expected_sha256[:12]}...) from {source_desc}.")
     return targets[0] / filename

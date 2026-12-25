@@ -1,0 +1,36 @@
+{
+  "schemaVersion": 1,
+  "comment": "Default FGAA Avatar Vision calibration config. Supports optional miniFan.colorBlades and miniFan.supportBadgeBlades (plus per-blade scriptSize) to decouple avatar/color/badge crops. Place a partial vision_config.override.json under <data_dir>/avatar-vision/ (or set -Dfgaa.avatarVisionConfig / FGAA_AVATAR_VISION_CONFIG) to tune without recompiling.",
+  "thresholds": {
+    "servantSquare": { "minScore": 0.63, "minMargin": 0.06 },
+    "ceSquare": { "minScore": 0.55, "minMargin": 0.06 },
+    "ceStrip": { "minScore": 0.52, "minMargin": 0.05 },
+    "servantStatus": { "minScore": 0.50, "minMargin": 0.05 },
+    "servantStatusPartyPrior": { "minScore": 0.32, "minMargin": 0.05 },
+    "servantCommandBig": { "minScore": 0.32, "minMargin": 0.04 },
+    "servantCommandMiniFan": { "minScore": 0.48, "minMargin": 0.10 }
+  },
+  "supportBadge": {
+    "bigCardHighThreshold": 0.80,
+    "miniFanHighThreshold": 0.90,
+    "bigCardLowThreshold": null,
+    "miniFanLowThreshold": 0.10
+  },
+  "miniFan": {
+    "scriptSize": 133.33,
+    "blades": [
+      { "dx": -300.0, "dy": -146.0, "angleDeg": -54.0 },
+      { "dx": -209.33, "dy": -260.67, "angleDeg": -36.0 },
+      { "dx": -97.33, "dy": -314.0, "angleDeg": -18.0 },
+      { "dx": 44.0, "dy": -319.33, "angleDeg": 18.0 },
+      { "dx": 172.0, "dy": -282.0, "angleDeg": 36.0 }
+    ],
+    "colorBlades": [
+      { "dx": -300.0, "dy": -146.0, "angleDeg": -36.0 },
+      { "dx": -209.33, "dy": -260.67, "angleDeg": -18.0 },
+      { "dx": -97.33, "dy": -314.0, "angleDeg": 0.0 },
+      { "dx": 30.67, "dy": -319.33, "angleDeg": 18.0 },
+      { "dx": 158.67, "dy": -282.0, "angleDeg": 36.0 }
+    ]
+  }
+}
